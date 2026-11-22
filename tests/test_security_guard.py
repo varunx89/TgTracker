@@ -205,3 +205,47 @@ def test_user_client_sandbox_self_entity_resolution():
             await mock_client.get_input_entity(999888777)
 
     asyncio.run(_run())
+
+
+def test_sandboxed_message_box_unauthorized_channel_suppression():
+    from telethon.tl import types, functions
+
+    mock_client = MagicMock()
+    mock_target_mb = MagicMock()
+    mock_target_mb.getting_diff_for = {4384040816}
+    mock_target_mb.possible_gaps = {4384040816: "gap"}
+    mock_target_mb.map = {4384040816: "state"}
+
+    # Simulate get_channel_difference on target
+    def mock_get_diff(chat_hashes):
+        if 4384040816 in mock_target_mb.getting_diff_for:
+            return functions.updates.GetChannelDifferenceRequest(
+                force=False,
+                channel=types.InputChannel(4384040816, 12345),
+                filter=types.ChannelMessagesFilterEmpty(),
+                pts=10,
+                limit=100,
+            )
+        return None
+
+    mock_target_mb.get_channel_difference = mock_get_diff
+    mock_client._message_box = mock_target_mb
+
+    apply_user_client_sandbox(mock_client, -1003783273056)
+    sandboxed_mb = mock_client._message_box
+
+    # Calling get_channel_difference should purge 4384040816 and return None
+    res = sandboxed_mb.get_channel_difference(MagicMock())
+    assert res is None
+    assert 4384040816 not in mock_target_mb.getting_diff_for
+    assert 4384040816 not in mock_target_mb.map
+    assert 4384040816 not in mock_target_mb.possible_gaps
+
+    # try_begin_get_diff with unauthorized channel should be completely ignored
+    sandboxed_mb.try_begin_get_diff(4384040816, "gap")
+    assert 4384040816 not in mock_target_mb.getting_diff_for
+
+    # apply_pts_info with unauthorized channel should be dropped
+    unauth_update = types.UpdateChannelTooLong(channel_id=4384040816, pts=50)
+    assert sandboxed_mb.apply_pts_info(unauth_update, reset_deadlines=set()) is None
+

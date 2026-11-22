@@ -26,9 +26,95 @@ from telethon.utils import get_peer_id, resolve_id
 logger = logging.getLogger("TgTracker.SecurityGuard")
 
 
-class SecurityAccessDeniedError(PermissionError):
+class SecurityAccessDeniedError(Exception):
     """Raised when an operation attempts to access an unauthorized chat or perform a forbidden action."""
     pass
+
+
+class SandboxedMessageBoxProxy:
+    """
+    Proxies Telethon's internal MessageBox to enforce zero-access privacy at the MTProto protocol level.
+    Prevents Telethon from tracking PTS, recording deadlines, or attempting to fetch updates / differences
+    for unauthorized channels that the logged-in user account may be subscribed to.
+    """
+
+    def __init__(self, target: Any, allowed_ids: Set[int]):
+        self._target = target
+        self._allowed_ids = allowed_ids
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("_target", "_allowed_ids"):
+            super().__setattr__(name, value)
+        else:
+            setattr(self._target, name, value)
+
+    def get_channel_difference(self, chat_hashes: Any) -> Any:
+        # Purge any unauthorized channel entries from getting_diff_for, possible_gaps, and map
+        if hasattr(self._target, "getting_diff_for"):
+            unauth = [
+                e for e in list(self._target.getting_diff_for)
+                if isinstance(e, int) and not is_peer_authorized(e, self._allowed_ids)
+            ]
+            for e in unauth:
+                self._target.getting_diff_for.discard(e)
+                if hasattr(self._target, "possible_gaps"):
+                    self._target.possible_gaps.pop(e, None)
+                if hasattr(self._target, "map"):
+                    self._target.map.pop(e, None)
+
+        req = self._target.get_channel_difference(chat_hashes)
+        if req is not None:
+            ch_id = getattr(getattr(req, "channel", None), "channel_id", None)
+            if ch_id is not None and not is_peer_authorized(ch_id, self._allowed_ids):
+                if hasattr(self._target, "getting_diff_for"):
+                    self._target.getting_diff_for.discard(ch_id)
+                if hasattr(self._target, "possible_gaps"):
+                    self._target.possible_gaps.pop(ch_id, None)
+                if hasattr(self._target, "map"):
+                    self._target.map.pop(ch_id, None)
+                return None
+        return req
+
+    def try_begin_get_diff(self, entry: Any, reason: str) -> None:
+        if isinstance(entry, int) and not is_peer_authorized(entry, self._allowed_ids):
+            if hasattr(self._target, "getting_diff_for"):
+                self._target.getting_diff_for.discard(entry)
+            if hasattr(self._target, "possible_gaps"):
+                self._target.possible_gaps.pop(entry, None)
+            if hasattr(self._target, "map"):
+                self._target.map.pop(entry, None)
+            return
+        return self._target.try_begin_get_diff(entry, reason)
+
+    def apply_pts_info(self, update: Any, *, reset_deadlines: Any) -> Any:
+        # If it's an UpdateChannelTooLong for an unauthorized channel, discard it immediately
+        ch_id = getattr(update, "channel_id", None)
+        if ch_id is not None and not is_peer_authorized(ch_id, self._allowed_ids):
+            return None
+
+        # Check inner message peer channel
+        msg = getattr(update, "message", None)
+        if msg is not None:
+            peer = getattr(msg, "peer_id", None)
+            peer_ch_id = getattr(peer, "channel_id", None)
+            if peer_ch_id is not None and not is_peer_authorized(peer_ch_id, self._allowed_ids):
+                return None
+
+        res = self._target.apply_pts_info(update, reset_deadlines=reset_deadlines)
+
+        # Purge any unauthorized channel entries that may have been created in map
+        if hasattr(self._target, "map"):
+            for e in list(self._target.map.keys()):
+                if isinstance(e, int) and not is_peer_authorized(e, self._allowed_ids):
+                    self._target.map.pop(e, None)
+                    if hasattr(self._target, "getting_diff_for"):
+                        self._target.getting_diff_for.discard(e)
+                    if hasattr(self._target, "possible_gaps"):
+                        self._target.possible_gaps.pop(e, None)
+        return res
 
 
 def is_self_entity(entity: Any) -> bool:
@@ -274,6 +360,10 @@ def apply_user_client_sandbox(client: TelegramClient, allowed_source_id: Union[i
                 raise SecurityAccessDeniedError("Security Policy Violation: Downloading unauthorized profile photos is blocked.")
             return await original_download_profile_photo(entity, *args, **kwargs)
         client.download_profile_photo = guarded_download_profile_photo
+
+    # 6. Sandbox MTProto updates MessageBox to prevent tracking or querying unauthorized channels
+    if hasattr(client, "_message_box"):
+        client._message_box = SandboxedMessageBoxProxy(client._message_box, allowed_ids)
 
     logger.info("User TelegramClient sandboxed successfully. Authorized source chat: %s", allowed_source_id)
     return client
