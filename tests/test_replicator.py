@@ -128,3 +128,136 @@ def test_media_exceeding_ram_limit_sends_notice():
         assert "exceeded the in-memory size threshold" in call_message
 
     asyncio.run(_run())
+
+
+def test_flood_wait_and_transient_error_retry():
+    async def _run():
+        from unittest.mock import patch
+        from telethon.errors import FloodWaitError
+
+        bot_client = MagicMock()
+        flood_err = FloodWaitError(request=None, capture=1)
+        bot_sent = MagicMock(id=7001)
+        bot_client.send_message = AsyncMock(
+            side_effect=[flood_err, TimeoutError("network hiccup"), bot_sent]
+        )
+
+        user_client = MagicMock()
+        replicator = MessageReplicator(bot_client, destination_chat_id=-1002222222222)
+
+        msg = MagicMock(id=401, media=None, text="Retry me", message="Retry me", entities=[], reply_to_msg_id=None, web_preview=False)
+
+        with patch("src.replicator.asyncio.sleep", new=AsyncMock()):
+            ok = await replicator.replicate(msg, user_client)
+
+        assert ok is True
+        assert bot_client.send_message.call_count == 3
+        assert replicator._get_destination_reply_id(401) == 7001
+
+    asyncio.run(_run())
+
+
+def test_webpage_media_routes_to_text_not_download():
+    async def _run():
+        from telethon.tl.types import MessageMediaWebPage, WebPageEmpty
+
+        bot_client = MagicMock()
+        bot_client.send_message = AsyncMock(return_value=MagicMock(id=7002))
+        bot_client.send_file = AsyncMock()
+        user_client = MagicMock()
+        user_client.download_media = AsyncMock()
+
+        replicator = MessageReplicator(bot_client, destination_chat_id=-1002222222222)
+
+        msg = MagicMock()
+        msg.id = 402
+        msg.media = MessageMediaWebPage(webpage=WebPageEmpty(id=1))
+        msg.text = "Check https://example.com"
+        msg.message = "Check https://example.com"
+        msg.entities = []
+        msg.reply_to_msg_id = None
+        msg.web_preview = True
+
+        ok = await replicator.replicate(msg, user_client)
+
+        assert ok is True
+        user_client.download_media.assert_not_called()
+        bot_client.send_file.assert_not_called()
+        bot_client.send_message.assert_called_once()
+        assert bot_client.send_message.call_args.kwargs["link_preview"] is True
+
+    asyncio.run(_run())
+
+
+def test_long_text_splits_into_chunks():
+    async def _run():
+        bot_client = MagicMock()
+        bot_client.send_message = AsyncMock(side_effect=[MagicMock(id=7101), MagicMock(id=7102)])
+        user_client = MagicMock()
+        replicator = MessageReplicator(bot_client, destination_chat_id=-1002222222222)
+
+        long_text = "A" * 5000
+        msg = MagicMock(id=403, media=None, text=long_text, message=long_text, entities=[], reply_to_msg_id=None, web_preview=False)
+
+        ok = await replicator.replicate(msg, user_client)
+
+        assert ok is True
+        assert bot_client.send_message.call_count == 2
+        assert replicator._get_destination_reply_id(403) == 7101
+
+    asyncio.run(_run())
+
+
+def test_dice_and_service_message_replication():
+    async def _run():
+        from telethon.tl.types import MessageActionPinMessage, MessageMediaDice
+
+        bot_client = MagicMock()
+        bot_client.send_message = AsyncMock(side_effect=[MagicMock(id=7201), MagicMock(id=7202)])
+        user_client = MagicMock()
+        replicator = MessageReplicator(
+            bot_client,
+            destination_chat_id=-1002222222222,
+            replicate_service_messages=True,
+        )
+
+        dice_msg = MagicMock(id=404, media=MessageMediaDice(value=6, emoticon="🎲"), text="", message="", reply_to_msg_id=None)
+        pin_msg = MagicMock(id=405, action=MessageActionPinMessage(), media=None, text="", message="", reply_to_msg_id=None)
+
+        assert await replicator.replicate(dice_msg, user_client) is True
+        assert await replicator.replicate(pin_msg, user_client) is True
+
+        assert bot_client.send_message.call_args_list[0].kwargs["message"] == "🎲 6"
+        assert "PinMessage" in bot_client.send_message.call_args_list[1].kwargs["message"]
+
+    asyncio.run(_run())
+
+
+def test_album_batch_replication_preserves_all_reply_ids():
+    async def _run():
+        bot_client = MagicMock()
+        bot_client.send_file = AsyncMock(return_value=[MagicMock(id=8001), MagicMock(id=8002)])
+        user_client = MagicMock()
+
+        async def fake_download(msg, file):
+            file.write(b"media-bytes")
+
+        user_client.download_media = AsyncMock(side_effect=fake_download)
+        replicator = MessageReplicator(bot_client, destination_chat_id=-1002222222222)
+
+        m1 = MagicMock(id=501, media=MagicMock(), text="Cap 1", message="Cap 1", reply_to_msg_id=None)
+        m1.file.size = 100
+        m1.file.name = "1.jpg"
+        m2 = MagicMock(id=502, media=MagicMock(), text="", message="", reply_to_msg_id=None)
+        m2.file.size = 100
+        m2.file.name = "2.jpg"
+
+        ok = await replicator.replicate_album([m2, m1], user_client)
+
+        assert ok is True
+        bot_client.send_file.assert_called_once()
+        assert len(bot_client.send_file.call_args.kwargs["file"]) == 2
+        assert replicator._get_destination_reply_id(501) == 8001
+        assert replicator._get_destination_reply_id(502) == 8002
+
+    asyncio.run(_run())

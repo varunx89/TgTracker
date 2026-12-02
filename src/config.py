@@ -44,6 +44,18 @@ class TrackerConfig(BaseModel):
     max_media_size_mb: int = Field(default=50, ge=1, le=500, description="Max media size (MB) allowed in RAM stream")
     preserve_replies: bool = Field(default=True, description="Preserve reply threading structure in destination group")
     replicate_service_messages: bool = Field(default=False, description="Replicate pin and join service notifications")
+    replicate_rate_limit_delay: float = Field(
+        default=1.5,
+        ge=0.0,
+        le=30.0,
+        description="Minimum delay in seconds between consecutive bot sends to prevent Telegram FloodWait bursts",
+    )
+    gap_check_interval_sec: float = Field(
+        default=15.0,
+        ge=0.0,
+        le=300.0,
+        description="Interval in seconds for lightweight MTProto gap recovery polling (0 disables)",
+    )
     log_level: str = Field(default="INFO", description="Logging level: DEBUG, INFO, WARNING, ERROR")
 
     device_model: str = Field(default="TgTracker-Secure", description="Device model string reported to Telegram MTProto")
@@ -152,6 +164,8 @@ def load_config(env_path: Optional[Union[str, Path]] = None) -> TrackerConfig:
         max_media_size_mb=int(os.getenv("MAX_MEDIA_SIZE_MB", "50")),
         preserve_replies=preserve_replies_val,
         replicate_service_messages=replicate_service_val,
+        replicate_rate_limit_delay=float(os.getenv("REPLICATE_RATE_LIMIT_DELAY", "1.5")),
+        gap_check_interval_sec=float(os.getenv("GAP_CHECK_INTERVAL_SEC", "15.0")),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         device_model=os.getenv("DEVICE_MODEL", "TgTracker-Secure"),
         system_version=os.getenv("SYSTEM_VERSION", "Linux"),

@@ -2,14 +2,17 @@
 Main Tracker Service orchestrator for TgTracker.
 
 Initializes encrypted session decryption, memory-only Telethon clients,
-active sandboxing, strict source-chat event listeners, and graceful lifecycle shutdown.
+active sandboxing, strict source-chat event listeners, ordered FIFO replication
+queue with deduplication, album batching, MTProto gap recovery, and graceful shutdown.
 """
 
 import asyncio
 import logging
 import signal
-from typing import Optional
-from telethon import TelegramClient, events
+from collections import OrderedDict
+from contextlib import suppress
+from typing import Any, Dict, List, Optional, Tuple
+from telethon import TelegramClient, events, functions, utils
 from telethon.sessions import MemorySession, StringSession
 
 from src.config import TrackerConfig
@@ -28,10 +31,13 @@ from src.security_guard import (
 
 logger = logging.getLogger("TgTracker.Service")
 
+MAX_SEEN_MESSAGE_IDS = 10000
+ALBUM_DEBOUNCE_SECONDS = 0.8
+
 
 class TrackerService:
     """
-    High-security Telegram message tracking service.
+    High-security Telegram message tracking service with ordered, fault-tolerant delivery.
     """
 
     def __init__(self, config: TrackerConfig):
@@ -41,6 +47,21 @@ class TrackerService:
         self.replicator: Optional[MessageReplicator] = None
         self._running = False
         self._shutdown_event = asyncio.Event()
+
+        # Ordered replication pipeline & deduplication
+        self._msg_queue: asyncio.Queue[Optional[Tuple[str, Any]]] = asyncio.Queue()
+        self._seen_msg_ids: OrderedDict[int, None] = OrderedDict()
+        self._last_seen_msg_id: Optional[int] = None
+        self._source_input_peer: Any = None
+
+        # Album (grouped_id) debouncing
+        self._album_buffers: Dict[int, List[Any]] = {}
+        self._album_tasks: Dict[int, asyncio.Task[None]] = {}
+
+        # Background tasks
+        self._worker_task: Optional[asyncio.Task[None]] = None
+        self._gap_task: Optional[asyncio.Task[None]] = None
+        self._gap_trigger_event = asyncio.Event()
 
     def _decrypt_session(self) -> str:
         """
@@ -56,9 +77,155 @@ class TrackerService:
             envelope_bytes = decode_envelope_b64(self.config.encrypted_session_string)
 
         session_string = decrypt_session_string(envelope_bytes, self.config.session_encryption_key)
-        # Ensure envelope bytes are discarded
         del envelope_bytes
         return session_string
+
+    def _mark_seen(self, msg_id: int) -> bool:
+        """
+        Records msg_id in bounded LRU set. Returns True if newly seen, False if duplicate.
+        """
+        if msg_id in self._seen_msg_ids:
+            return False
+        self._seen_msg_ids[msg_id] = None
+        if len(self._seen_msg_ids) > MAX_SEEN_MESSAGE_IDS:
+            self._seen_msg_ids.popitem(last=False)
+        if self._last_seen_msg_id is None or msg_id > self._last_seen_msg_id:
+            self._last_seen_msg_id = msg_id
+        return True
+
+    async def _enqueue_message(self, message: Any) -> None:
+        """
+        Deduplicates and enqueues an incoming message, batching grouped album items.
+        """
+        if message is None:
+            return
+        msg_id = getattr(message, "id", None)
+        if isinstance(msg_id, int):
+            if not self._mark_seen(msg_id):
+                logger.debug("Ignoring duplicate message ID %s", msg_id)
+                return
+
+        grouped_id = getattr(message, "grouped_id", None)
+        if isinstance(grouped_id, int):
+            buf = self._album_buffers.setdefault(grouped_id, [])
+            buf.append(message)
+            existing_task = self._album_tasks.get(grouped_id)
+            if existing_task and not existing_task.done():
+                existing_task.cancel()
+            self._album_tasks[grouped_id] = asyncio.create_task(self._flush_album_after_delay(grouped_id))
+            return
+
+        await self._msg_queue.put(("single", message))
+
+    async def _flush_album_after_delay(self, grouped_id: int) -> None:
+        """Waits briefly for remaining album items, then enqueues the album as a single batch."""
+        try:
+            await asyncio.sleep(ALBUM_DEBOUNCE_SECONDS)
+            items = self._album_buffers.pop(grouped_id, [])
+            self._album_tasks.pop(grouped_id, None)
+            if items:
+                await self._msg_queue.put(("album", items))
+        except asyncio.CancelledError:
+            pass
+
+    async def _replication_worker(self) -> None:
+        """
+        Sequential worker draining _msg_queue in strict FIFO order.
+        Guarantees message ordering, reply-map consistency, and rate-limited delivery.
+        """
+        while True:
+            item = await self._msg_queue.get()
+            try:
+                if item is None:
+                    break
+                kind, payload = item
+                if self.replicator is None or self.user_client is None:
+                    continue
+                if kind == "album":
+                    await self.replicator.replicate_album(payload, self.user_client)
+                else:
+                    await self.replicator.replicate(payload, self.user_client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error("Unexpected error in replication worker: %s", type(e).__name__)
+            finally:
+                self._msg_queue.task_done()
+
+    async def _recover_missed_messages(self) -> None:
+        """
+        Queries recent source chat history since _last_seen_msg_id to recover any
+        messages dropped by MTProto gaps or temporary disconnects.
+        """
+        if (
+            not self._running
+            or self.user_client is None
+            or self._source_input_peer is None
+            or self._last_seen_msg_id is None
+        ):
+            return
+
+        try:
+            history = await self.user_client(
+                functions.messages.GetHistoryRequest(
+                    peer=self._source_input_peer,
+                    offset_id=0,
+                    offset_date=None,
+                    add_offset=0,
+                    limit=100,
+                    max_id=0,
+                    min_id=self._last_seen_msg_id,
+                    hash=0,
+                )
+            )
+            messages = getattr(history, "messages", None)
+            if not isinstance(messages, list) or not messages:
+                return
+
+            # Enqueue oldest-first so ordering and replies are preserved
+            new_msgs = [
+                m for m in messages
+                if isinstance(getattr(m, "id", None), int)
+                and m.id > self._last_seen_msg_id
+                and m.id not in self._seen_msg_ids
+            ]
+            new_msgs.sort(key=lambda m: m.id)
+
+            if new_msgs:
+                logger.info(
+                    "Gap recovery found %d missed message(s) (IDs %s..%s). Enqueuing...",
+                    len(new_msgs), new_msgs[0].id, new_msgs[-1].id,
+                )
+                for m in new_msgs:
+                    await self._enqueue_message(m)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("Gap recovery check skipped (%s)", type(e).__name__)
+
+    async def _gap_recovery_loop(self) -> None:
+        """Periodically checks for missed messages or wakes immediately on UpdateChannelTooLong."""
+        interval = self.config.gap_check_interval_sec
+        if interval <= 0:
+            return
+
+        while self._running:
+            try:
+                try:
+                    await asyncio.wait_for(self._gap_trigger_event.wait(), timeout=interval)
+                    self._gap_trigger_event.clear()
+                    # Brief pause to let Telethon's own catch_up settle first
+                    await asyncio.sleep(1.0)
+                except asyncio.TimeoutError:
+                    pass
+
+                if not self._running:
+                    break
+                await self._recover_missed_messages()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug("Gap recovery loop error: %s", type(e).__name__)
 
     async def start(self) -> None:
         """
@@ -86,7 +253,6 @@ class TrackerService:
                 retry_delay=5,
             )
         finally:
-            # Wipe raw session string variable from local stack immediately
             raw_session_str = "0" * len(raw_session_str)
             del raw_session_str
 
@@ -139,14 +305,11 @@ class TrackerService:
             replicate_media=self.config.replicate_media,
             max_media_size_mb=self.config.max_media_size_mb,
             preserve_replies=self.config.preserve_replies,
+            replicate_service_messages=self.config.replicate_service_messages,
+            min_send_interval=self.config.replicate_rate_limit_delay,
         )
 
         # 9. Synchronize channel state & entity cache for MTProto channel updates
-        # Since get_dialogs() is sandboxed for zero-access privacy, Telethon's internal MessageBox
-        # and EntityCache must be explicitly initialized with the authorized channel's access_hash
-        # and current PTS sequence. Without this, Telegram channel differences and UpdateChannelTooLong
-        # events are silently dropped by MTProto client loops.
-        from telethon import functions, utils
         try:
             try:
                 bare_channel_id = utils.get_peer_id(source_entity, add_mark=False)
@@ -154,12 +317,12 @@ class TrackerService:
                 raw_id = getattr(source_entity, "id", None) or getattr(source_entity, "channel_id", None)
                 bare_channel_id = int(raw_id) if raw_id is not None else abs(int(str(self.config.source_track_chat_id).replace("-100", "")))
 
-            # Ensure channel access_hash is in EntityCache
             if hasattr(self.user_client, "_mb_entity_cache"):
                 self.user_client._mb_entity_cache.extend([], [source_entity])
 
-            # Query initial message history to resolve active PTS
             input_peer = await self.user_client.get_input_entity(source_entity)
+            self._source_input_peer = input_peer
+
             history = await self.user_client(functions.messages.GetHistoryRequest(
                 peer=input_peer,
                 offset_id=0,
@@ -170,6 +333,12 @@ class TrackerService:
                 min_id=0,
                 hash=0,
             ))
+
+            hist_msgs = getattr(history, "messages", None)
+            if isinstance(hist_msgs, list) and hist_msgs:
+                latest_id = getattr(hist_msgs[0], "id", None)
+                if isinstance(latest_id, int):
+                    self._last_seen_msg_id = latest_id
 
             channel_pts = getattr(history, "pts", None)
             if hasattr(self.user_client, "_message_box"):
@@ -206,30 +375,34 @@ class TrackerService:
         except Exception as e:
             logger.warning("Could not complete catch_up: %s", type(e).__name__)
 
-        # 10. Register strictly guarded message listener
+        # 10. Start sequential replication worker & gap recovery loop
+        self._running = True
+        self._worker_task = asyncio.create_task(self._replication_worker())
+        if self.config.gap_check_interval_sec > 0:
+            self._gap_task = asyncio.create_task(self._gap_recovery_loop())
+
+        # 11. Register strictly guarded message listener
         @self.user_client.on(events.NewMessage(chats=source_entity))
         async def on_new_message(event):
-            # Double-check gatekeeper filter for complete defense-in-depth
             if not is_event_strictly_authorized(event, allowed_source_ids):
-                # Suppress peer IDs in log to protect personal account privacy
                 del event
                 return
 
-            logger.info("New message received [ID: %s] from tracked source chat -> Replicating...", event.message.id)
+            logger.info("New message received [ID: %s] -> Queuing for replication...", event.message.id)
             try:
-                await self.replicator.replicate(event.message, self.user_client)
+                await self._enqueue_message(event.message)
             except Exception as e:
-                # Sanitize error to avoid leaking message snippets or user info
-                logger.error("Error in replication pipeline: %s", type(e).__name__)
+                logger.error("Error queuing message: %s", type(e).__name__)
             finally:
                 del event
 
         @self.user_client.on(events.Raw())
         async def on_raw_update(event):
-            # Safe diagnostic logging of raw MTProto updates (type name only, zero payload)
-            logger.debug("Raw MTProto event received: %s", type(event).__name__)
+            event_name = type(event).__name__
+            logger.debug("Raw MTProto event received: %s", event_name)
+            if event_name == "UpdateChannelTooLong":
+                self._gap_trigger_event.set()
 
-        self._running = True
         logger.info("TgTracker is ACTIVE. Listening strictly on group: %s", self.config.source_track_chat_id)
 
     async def run_until_disconnected(self) -> None:
@@ -241,7 +414,6 @@ class TrackerService:
             except (NotImplementedError, RuntimeError):
                 pass
 
-        # Concurrently run Telethon update loop and watch for shutdown signal
         shutdown_waiter = asyncio.create_task(self._shutdown_event.wait())
         client_waiter = asyncio.create_task(self.user_client.run_until_disconnected())
 
@@ -260,10 +432,35 @@ class TrackerService:
         logger.info("Stopping TgTracker Service...")
         self._running = False
         self._shutdown_event.set()
+        self._gap_trigger_event.set()
 
     async def cleanup(self) -> None:
-        """Disconnects clients and securely wipes memory."""
+        """Drains/cancels background tasks, disconnects clients, and securely wipes memory."""
         logger.info("Cleaning up connections and memory...")
+        self._running = False
+
+        # Cancel pending album debounce timers
+        for task in list(self._album_tasks.values()):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._album_tasks.clear()
+        self._album_buffers.clear()
+
+        # Stop gap recovery task
+        if self._gap_task and not self._gap_task.done():
+            self._gap_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._gap_task
+        self._gap_task = None
+
+        # Stop sequential replication worker cleanly
+        if self._worker_task and not self._worker_task.done():
+            self._worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._worker_task
+        self._worker_task = None
+
         if self.user_client and self.user_client.is_connected():
             await self.user_client.disconnect()
         if self.bot_client and self.bot_client.is_connected():
